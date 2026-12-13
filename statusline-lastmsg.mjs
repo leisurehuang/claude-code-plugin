@@ -7,9 +7,14 @@
 // 最近一条真实的用户消息——跳过工具结果、meta 注入、命令回显、任务通知等——取首行截断后输出。
 // 会话定位用环境变量 CLAUDE_CODE_SESSION_ID（Claude Code 注入给 statusLine 进程），精确不串台。
 //
+// 颜色：HUD 会先剥掉 label 内容里的 ANSI 转义，再按 colors.label（默认暗灰）给整段上色，
+// 所以彩色没法直接写进 label。--hud 模式改为包一层：先跑 HUD，再把输出里 💬 标签前的那段
+// 着色码替换成鲜艳的 COLOR（见下方可调参数），其余行原样透传。
+//
 // 用法：
-//   node statusline-lastmsg.mjs              # 由 claude-hud --extra-cmd 调用，输出 {"label":"…"}
-//   node statusline-lastmsg.mjs --debug      # 同上，另在 stderr 打印定位过程
+//   node statusline-lastmsg.mjs              # label 模式（供 --hud 内部的 --extra-cmd 调用）
+//   node statusline-lastmsg.mjs --hud        # 状态栏入口：跑 claude-hud 并给 💬 标签上色
+//   node statusline-lastmsg.mjs --hud --debug  # 同上，另在 stderr 打印标签定位过程
 //   node statusline-lastmsg.mjs --install    # 把 statusLine 接线写入 ~/.claude/settings.json
 //   node statusline-lastmsg.mjs --uninstall  # 还原为纯 claude-hud statusLine
 //
@@ -19,11 +24,17 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 // ---- 可调参数 ----
 const PREFIX = '💬 '; // 显示前缀（💬 占 2 个 UTF-16 单元，加空格共 3）
 const MAX_LABEL = 50; // claude-hud 对 label 的硬上限（UTF-16 单元，含前缀）
+// 提示文字的颜色（SGR 转义）：默认加粗 + 亮橙，和 HUD 其他段位的青/黄/品红/绿都错开。
+// 想换颜色改这里：'\x1b[96m' 亮青、'\x1b[95m' 亮紫、'\x1b[38;2;255;105;180m' 真彩粉；
+// 去掉开头的 '1;' 即不加粗。
+const COLOR = '\x1b[1;38;5;208m';
+const RESET = '\x1b[0m';
 const COLD_SCAN_LIMIT = 32 * 1024 * 1024; // 无缓存时最多向前回扫的字节数
 const WARM_SCAN_LIMIT = 8 * 1024 * 1024; // 有缓存时每次增量扫描的上限
 const CHUNK = 1024 * 1024;
@@ -290,6 +301,58 @@ function findLastLabel(file, debug) {
   return null;
 }
 
+// ---- --hud：跑 claude-hud 并给 💬 标签上色 ----
+// HUD 渲染出的标签形如 `<SGR>💬 …\x1b[0m`（SGR 默认 \x1b[2m 暗灰，或 colors.label 的覆盖值）。
+// 行首带整体 RESET 前缀；超宽按分隔符换行后标签可能独占一行，被截断时标签段顶到行尾。
+const LABEL_COLORED_TEST = /\x1b\[[0-9;]*m💬 /;
+const LABEL_COLORED_RE = /\x1b\[[0-9;]*m(?=💬 )/g;
+const LABEL_PLAIN_RE = /(💬 [^\x1b]*?)(?= \| | │ |$)/; // HUD 没给标签上色时兜底：包到分隔符/行尾
+
+function recolorLine(line) {
+  if (LABEL_COLORED_TEST.test(line)) return line.replace(LABEL_COLORED_RE, COLOR);
+  return line.replace(LABEL_PLAIN_RE, `${COLOR}$1${RESET}`);
+}
+
+function runHud(args) {
+  if (!fs.existsSync(HUD_SHIM)) {
+    console.error(`找不到 claude-hud 启动器：${HUD_SHIM}\n请先安装 claude-hud 插件（claude plugin install claude-hud@claude-hud）。`);
+    process.exit(1);
+  }
+  process.stdout.on('error', () => {}); // 下游提前关管道（EPIPE）不致命
+  const debug = args.includes('--debug');
+  const extraCmd = `'${process.execPath}' '${SCRIPT_PATH}'${debug ? ' --debug' : ''}`;
+  const child = spawn(process.execPath, [HUD_SHIM, '--extra-cmd', extraCmd], {
+    stdio: ['inherit', 'pipe', 'inherit'], // stdin 直接透传给 HUD；stdout 拦下来重新着色
+    env: { ...process.env, CLAUDE_HUD_ALLOW_EXTRA_CMD: '1' },
+  });
+  let pending = '';
+  const write = (s) => {
+    try {
+      process.stdout.write(s);
+    } catch {}
+  };
+  child.stdout.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => {
+    pending += chunk;
+    let nl = pending.indexOf('\n');
+    while (nl !== -1) {
+      write(recolorLine(pending.slice(0, nl)) + '\n');
+      pending = pending.slice(nl + 1);
+      nl = pending.indexOf('\n');
+    }
+  });
+  child.stdout.on('end', () => {
+    if (pending) write(recolorLine(pending));
+  });
+  child.on('error', (e) => {
+    console.error(`claude-hud 启动失败：${e.message}`);
+    process.exitCode = 1;
+  });
+  child.on('close', (code) => {
+    if (code !== 0) process.exitCode = code ?? 1;
+  });
+}
+
 // ---- 安装 / 还原 ----
 function assertQuotable(...paths) {
   for (const p of paths) {
@@ -321,7 +384,7 @@ function install() {
     console.error('Windows 的 statusLine 引号规则不同，本脚本暂不支持自动安装。');
     process.exit(1);
   }
-  assertQuotable(process.execPath, HUD_SHIM, SCRIPT_PATH);
+  assertQuotable(process.execPath, SCRIPT_PATH);
   let settings = {};
   try {
     settings = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8'));
@@ -336,9 +399,7 @@ function install() {
     console.error(`检测到非 claude-hud 的自定义 statusLine：\n  ${prev}\n如确认要覆盖，请加 --force 重跑。`);
     process.exit(1);
   }
-  const command =
-    `CLAUDE_HUD_ALLOW_EXTRA_CMD=1 '${process.execPath}' '${HUD_SHIM}'` +
-    ` --extra-cmd "'${process.execPath}' '${SCRIPT_PATH}'"`;
+  const command = `'${process.execPath}' '${SCRIPT_PATH}' --hud`;
   if (prev === command) {
     console.log('statusLine 已是最新接线，无需改动。');
     return;
@@ -378,6 +439,7 @@ function main() {
   }
   if (args.includes('--install')) return install();
   if (args.includes('--uninstall')) return uninstall();
+  if (args.includes('--hud')) return runHud(args);
 
   const debug = args.includes('--debug');
   try {
@@ -392,10 +454,11 @@ function main() {
   }
 }
 
-const __doc__ = `statusline-lastmsg.mjs — claude-hud 状态栏显示最后一条用户消息
+const __doc__ = `statusline-lastmsg.mjs — claude-hud 状态栏显示最后一条用户消息（鲜艳色）
 用法：
-  node statusline-lastmsg.mjs              label 模式（供 --extra-cmd 调用）
-  node statusline-lastmsg.mjs --debug      label 模式 + stderr 调试信息
+  node statusline-lastmsg.mjs              label 模式（供 --hud 内部 --extra-cmd 调用）
+  node statusline-lastmsg.mjs --hud        状态栏入口：跑 claude-hud 并给 💬 标签上色
+  node statusline-lastmsg.mjs --debug      label/--hud 模式 + stderr 调试信息
   node statusline-lastmsg.mjs --install    接线到 ~/.claude/settings.json（--force 覆盖其他自定义 statusLine）
   node statusline-lastmsg.mjs --uninstall  还原为纯 claude-hud`;
 

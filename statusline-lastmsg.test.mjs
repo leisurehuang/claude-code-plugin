@@ -3,8 +3,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
-const SCRIPT = path.join(process.env.HOME, '.claude', 'statusline-lastmsg.mjs');
+// 优先测脚本同目录的副本（仓库里跑=测仓库版；装到 ~/.claude 后跑=测已装版）
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const SCRIPT = fs.existsSync(path.join(HERE, 'statusline-lastmsg.mjs'))
+  ? path.join(HERE, 'statusline-lastmsg.mjs')
+  : path.join(process.env.HOME, '.claude', 'statusline-lastmsg.mjs');
+// 源码里的 COLOR 是 '\x1b[…]' 写法，读出来是字面文本，转回真实转义字符
+const COLOR = (/const COLOR = '([^']+)';/.exec(fs.readFileSync(SCRIPT, 'utf8'))?.[1] ?? '\\x1b[1;38;5;208m')
+  .replace(/\\x([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)));
 const CFG = '/tmp/sl-config';
 const PROJ = '/tmp/slproj';
 const DIR_MAIN = path.join(CFG, 'projects', '-tmp-slproj');
@@ -150,6 +158,72 @@ check('空会话无输出', empty.out, '');
 const dbg = run({ CLAUDE_CODE_SESSION_ID: SID_A }, ['--debug']);
 check('debug 模式 stdout 仍是纯 JSON', (() => { try { return typeof JSON.parse(dbg.out).label; } catch { return 'invalid'; } })(), 'string');
 
+// ---- --hud 包装模式：假 HUD 模拟 claude-hud 的输出形态，验证上色 / 兜底 / 透传 ----
+const FAKE_HUD_DIR = path.join(CFG, 'plugins', 'claude-hud');
+const FAKE_HUD = path.join(FAKE_HUD_DIR, 'statusline.mjs');
+fs.mkdirSync(FAKE_HUD_DIR, { recursive: true });
+fs.writeFileSync(FAKE_HUD, `
+import { exec } from 'node:child_process';
+if (process.env.FAKE_HUD_EMPTY) process.exit(0);
+if (process.env.FAKE_HUD_FAIL) { process.stdout.write('boom\\n'); process.exit(3); }
+exec(process.argv[3], { timeout: 3000 }, (err, out) => {
+  const label = JSON.parse(out).label;
+  const dim = (s) => '\\x1b[2m' + s + '\\x1b[0m';
+  if (process.env.FAKE_HUD_PLAIN) {
+    process.stdout.write('\\x1b[0m\\x1b[2mContext\\x1b[0m │ ' + label + '\\n');
+  } else {
+    process.stdout.write([
+      '\\x1b[0m\\x1b[36m[Opus]\\x1b[0m │ \\x1b[33mproj\\x1b[0m',
+      '\\x1b[0m' + dim(label),
+      '\\x1b[0m' + dim('Context') + ' bar',
+    ].join('\\n') + '\\n');
+  }
+});
+`);
+
+function runHudMode(extraEnv = {}, input = '{"session_id":"none"}') {
+  const r = spawnSync(process.execPath, [SCRIPT, '--hud'], {
+    encoding: 'utf8',
+    input,
+    env: { CLAUDE_CONFIG_DIR: CFG, CLAUDE_PROJECT_DIR: PROJ, CLAUDE_CODE_SESSION_ID: SID_A, ...extraEnv },
+  });
+  return { out: r.stdout, err: r.stderr, status: r.status };
+}
+
+fs.rmSync(path.join(CFG, 'statusline-lastmsg.cache.json'), { force: true });
+fs.writeFileSync(fA, [userText('上色测试消息')].join('\n') + '\n');
+
+const hudOut = runHudMode();
+check('hud: 💬 段被替换为鲜艳色', hudOut.out, [
+  '\x1b[0m\x1b[36m[Opus]\x1b[0m │ \x1b[33mproj\x1b[0m',
+  `\x1b[0m${COLOR}💬 上色测试消息\x1b[0m`,
+  '\x1b[0m\x1b[2mContext\x1b[0m bar',
+  '',
+].join('\n'));
+check('hud: 其余行不动', hudOut.out.includes('\x1b[0m\x1b[2mContext\x1b[0m bar'), true);
+
+const plainHud = runHudMode({ FAKE_HUD_PLAIN: '1' });
+check('hud: 无色时兜底上色', plainHud.out, `\x1b[0m\x1b[2mContext\x1b[0m │ ${COLOR}💬 上色测试消息\x1b[0m\n`);
+
+const emptyHud = runHudMode({ FAKE_HUD_EMPTY: '1' });
+check('hud: 空输出退出码', emptyHud.status, 0);
+check('hud: 空输出无输出', emptyHud.out, '');
+
+const failHud = runHudMode({ FAKE_HUD_FAIL: '1' });
+check('hud: 失败退出码透传', failHud.status, 3);
+check('hud: 失败输出原样透传', failHud.out, 'boom\n');
+
+// ---- --install / --uninstall（沙箱 CONFIG_DIR，用假 HUD 启动器）----
+const OLD_CMD = `CLAUDE_HUD_ALLOW_EXTRA_CMD=1 'nodeX' '${FAKE_HUD}' --extra-cmd "'nodeX' 'scriptX'"`;
+fs.writeFileSync(path.join(CFG, 'settings.json'), JSON.stringify({ statusLine: { type: 'command', command: OLD_CMD } }));
+run({}, ['--install']);
+const wired = JSON.parse(fs.readFileSync(path.join(CFG, 'settings.json'), 'utf8')).statusLine.command;
+check('install: 新接线是 --hud 形态', wired, `'${process.execPath}' '${SCRIPT}' --hud`);
+check('install: 幂等', run({}, ['--install']).out.includes('无需改动'), true);
+run({}, ['--uninstall']);
+const restored = JSON.parse(fs.readFileSync(path.join(CFG, 'settings.json'), 'utf8')).statusLine.command;
+check('uninstall: 还原为纯 HUD 接线', restored, `'${process.execPath}' '${FAKE_HUD}'`);
+
 // ---- 真实会话冒烟：找本机最新的会话 transcript，要求标签非空（不绑定具体内容，任何机器都能跑）----
 {
   const projects = path.join(process.env.HOME, '.claude', 'projects');
@@ -172,6 +246,32 @@ check('debug 模式 stdout 仍是纯 JSON', (() => { try { return typeof JSON.pa
     check('REAL: 标签非空且带 💬 前缀', typeof real === 'string' && real.startsWith('💬 '), true);
   } else {
     console.log('REAL: 跳过（本机没有会话 transcript）');
+  }
+}
+
+// ---- 真实 HUD 冒烟：用上一次真实刷新的 stdin 跑完整 --hud 链路，验证 💬 段真的被上色 ----
+{
+  const hb = path.join(process.env.HOME, '.claude', 'plugins', 'claude-hud', 'heartbeat.json');
+  try {
+    const heartbeat = JSON.parse(fs.readFileSync(hb, 'utf8'));
+    if (heartbeat?.stdin?.session_id) {
+      const real = spawnSync(process.execPath, [SCRIPT, '--hud'], {
+        encoding: 'utf8',
+        input: JSON.stringify(heartbeat.stdin),
+        env: {
+          ...process.env,
+          CLAUDE_CONFIG_DIR: path.join(process.env.HOME, '.claude'),
+          CLAUDE_CODE_SESSION_ID: heartbeat.stdin.session_id,
+          COLUMNS: '150',
+        },
+      });
+      console.log(`REAL --hud exit=${real.status}，输出 ${real.stdout.split('\n').length - 1} 行`);
+      check('REAL: --hud 输出含鲜艳色的 💬 标签', real.stdout.includes(`${COLOR}💬 `), true);
+    } else {
+      console.log('REAL --hud: 跳过（heartbeat 无 stdin）');
+    }
+  } catch {
+    console.log('REAL --hud: 跳过（本机没有 claude-hud heartbeat）');
   }
 }
 
